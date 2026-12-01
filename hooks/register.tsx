@@ -890,6 +890,7 @@ export const register: Register = on => {
     const sessionRows = await read($, sessionRowsAtom)
     const openSession = await read($, openSessionAtom)
     const promptRows = await read($, promptRowsAtom)
+    const sessionId = await $.session.id().catch(() => null)
     const cols = Math.max(24, e.props.bodyColumns ?? 40)
 
     const refreshButton = (
@@ -1428,15 +1429,45 @@ export const register: Register = on => {
       </Box>
     )
 
+    // This session: the chat this pane runs in, its latest prompt first.
+    const here = data.chats.find(c => c.id === sessionId)
+    const thisSession = here ? (
+      <Box flexDirection="column" gap={1}>
+        {cardRow(
+          card(
+            'This session',
+            `~${usd(here.cost)}`,
+            `${fmt(here.tokens)} tokens`,
+          ),
+          card(
+            'Started',
+            here.start ? `${shortDate(here.start.slice(0, 10))}, ${here.start.slice(11, 16)}` : shortDate(here.day),
+            here.subagents ? `incl. ${commas(here.subagents)} subagent${here.subagents === 1 ? '' : 's'} · ${usd(here.subCost ?? 0)}` : 'no subagents',
+          ),
+        )}
+        {panel(
+          'Prompts',
+          `${here.prompts?.length ?? here.promptCount ?? 0}`,
+          'Latest first. Each prompt with its subagents; updates after each reply.',
+          promptList({ ...here, prompts: here.prompts && [...here.prompts].reverse() }),
+        )}
+      </Box>
+    ) : (
+      <Text dimColor wrap="wrap">
+        No usage in this session yet. It shows here a few seconds after Claude's next reply.
+      </Text>
+    )
+
     const time = new Date(data.updatedAt).toTimeString().slice(0, 5)
 
     return (
       <Box flexDirection="column" gap={1}>
-        <Box flexDirection="row" justifyContent="space-between" alignItems="center">
-          <Box flexDirection="row" gap={1}>
+        <Box flexDirection="row" flexWrap="wrap" justifyContent="space-between" alignItems="center" gap={1}>
+          <Box flexDirection="row" flexWrap="wrap" gap={1}>
             {tabButton('overview', 'Overview')}
             {tabButton('models', 'Models')}
             {tabButton('sessions', 'Sessions')}
+            {tabButton('here', 'This session')}
             {tabButton('analytics', 'Analytics')}
           </Box>
           <Box flexDirection="row" gap={1}>
@@ -1445,7 +1476,7 @@ export const register: Register = on => {
             {rangeButton('7d', '7d')}
           </Box>
         </Box>
-        {tab === 'overview' ? overview : tab === 'models' ? models : tab === 'sessions' ? sessionsTab : analytics}
+        {tab === 'overview' ? overview : tab === 'models' ? models : tab === 'sessions' ? sessionsTab : tab === 'here' ? thisSession : analytics}
         <Box flexDirection="row" gap={1} alignItems="center">
           <Text dimColor>{error ? `Refresh failed: ${error}` : `Updated ${time}`}</Text>
           {refreshButton}

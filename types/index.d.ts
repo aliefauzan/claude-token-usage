@@ -109,7 +109,7 @@ export type Usage = {
 }
 
 export type Status = { isLoading: boolean; error: string | null }
-export type Tab = 'overview' | 'models' | 'sessions' | 'analytics'
+export type Tab = 'overview' | 'models' | 'sessions' | 'here' | 'analytics'
 export type SessionSort = 'recent' | 'cost'
 export type Breakdown = 'feature' | 'model' | 'project' | 'surface'
 export type Range = 'all' | '30d' | '7d'

@@ -228,13 +228,19 @@ test('sessions sort by latest activity or cost, and describe their prompts', () 
   expect(promptLine({ ...CHATS[0]!.prompts![1]!, kind: 's', subagents: 1 }, '2026-11-10')).toBe('10:00 · 1 subagent · scheduled')
 })
 
-const start = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], output: ReturnType<typeof ran>) => {
+const start = async (
+  $: Parameters<TestBody>[0],
+  on: Parameters<TestBody>[1],
+  output: ReturnType<typeof ran>,
+  sessionId = 'a',
+) => {
   const clock = mock.clock(on)
   on('command.register', () => ({ value: { command: 'token-usage' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.status', () => ({ value: undefined }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('process.run', () => output)
+  on('session.id', () => ({ value: sessionId }))
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
   await clock.advance(0)
 }
@@ -337,6 +343,31 @@ test('the sessions tab lists chats and opens one to its prompts', async ($, on) 
     await ui.press({ key: 'tab-overview' })
     await ui.unmount()
   }
+})
+
+test('this session shows the chat the pane runs in, latest prompt first', async ($, on) => {
+  await start($, on, ran(0, OUTPUT, ''))
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'tab-here' })
+    expect((await ui.find({ type: 'Text', text: /^~\$3\.00$/ }))?.text).toBe('~$3.00')
+    expect(await ui.find({ type: 'Text', text: /^1\.2M tokens$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^Nov 10, 09:00$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^incl\. 2 subagents · \$1\.50$/ })).toBeDefined()
+    const texts = (await ui.findAll({ type: 'Text' })).map(t => t.text)
+    expect(texts.indexOf('Try again')).toBeLessThan(texts.indexOf('Make the intro video'))
+    await ui.press({ key: 'tab-overview' })
+    await ui.unmount()
+  }
+})
+
+test('this session waits for its first reply', async ($, on) => {
+  await start($, on, ran(0, OUTPUT, ''), 'new')
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab-here' })
+  expect(await ui.find({ type: 'Text', text: /^No usage in this session yet/ })).toBeDefined()
+  await ui.press({ key: 'tab-overview' })
+  await ui.unmount()
 })
 
 test('a failing aggregator shows the error, not a crash', async ($, on) => {
