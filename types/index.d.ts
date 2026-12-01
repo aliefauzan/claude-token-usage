@@ -34,19 +34,48 @@ export type Day = {
   r?: Record<string, number>
 }
 
-/** One chat: a main session with its subagents, filed under the day it started. */
+/**
+ * One prompt of a chat: a message a person typed (or a scheduled run) and
+ * everything up to the next one, its subagents included. Each reply counted once.
+ */
+export type Prompt = {
+  /** The first words typed, or the slash command run. */
+  text: string
+  /** "h": typed by a person; "s": a scheduled run. */
+  kind: 'h' | 's'
+  /** Local start time, YYYY-MM-DDTHH:MM:SS. */
+  at: string
+  /** From the prompt to its last line, subagents included. */
+  ms: number
+  tokens: number
+  cost: number
+  subagents: number
+}
+
+/**
+ * One chat: a main session with its subagents, filed under the day it
+ * started. Its figures count each reply once.
+ */
 export type Chat = {
   id: string
   title: string
   project: string
   surface: string
   day: string
+  /** Local times of the first and last line, YYYY-MM-DDTHH:MM:SS. */
+  start?: string
+  end?: string
   /** The model with the most tokens. */
   model: string
   tokens: number
   cost: number
   subagents: number
+  /** The subagents' share of `cost`. */
+  subCost?: number
   msgs: number
+  promptCount?: number
+  /** Kept for the chats of the last 31 days only. */
+  prompts?: Prompt[]
 }
 
 export type Meta = {
@@ -73,7 +102,8 @@ export type Usage = {
 }
 
 export type Status = { isLoading: boolean; error: string | null }
-export type Tab = 'overview' | 'models' | 'analytics'
+export type Tab = 'overview' | 'models' | 'sessions' | 'analytics'
+export type SessionSort = 'recent' | 'cost'
 export type Breakdown = 'feature' | 'model' | 'project' | 'surface'
 export type Range = 'all' | '30d' | '7d'
 
@@ -89,6 +119,14 @@ declare module 'claude-code' {
       openProject: string | null
       /** How many rows Top projects shows. */
       projectRows: number
+      /** The Sessions tab's order. */
+      sessionSort: SessionSort
+      /** How many sessions the Sessions tab shows. */
+      sessionRows: number
+      /** The session whose prompts are open. */
+      openSession: string | null
+      /** How many prompts the open session shows. */
+      promptRows: number
     }
   }
 }

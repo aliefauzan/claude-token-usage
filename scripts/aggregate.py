@@ -25,18 +25,21 @@ Prints JSON:
        "f" / "p" / "s": {"feature" / "project" / "surface": tokens} from the
            transcripts (shares of the day; days with no transcripts lack them),
        "tl": {"tool": calls}, "r": {"model": replies}}},
-   "chats": [{"id", "title", "project", "surface", "day", "model", "tokens",
-              "cost", "subagents", "msgs"}]}  (every chat of the last 31 days
-           and the 40 largest before them)
+   "chats": [{"id", "title", "project", "surface", "day", "start", "end",
+              "model", "tokens", "cost", "subagents", "subCost", "msgs",
+              "promptCount", "prompts": [{"text", "kind", "at", "ms", "tokens",
+              "cost", "subagents"}]}]}  (every chat of the last 31 days, with
+           its prompts, and the 40 largest before them; a chat's figures
+           count each reply once)
 A per-file cache keyed on size + mtime makes refreshes incremental.
 """
-import json, os, time
+import json, os, re, time
 from datetime import datetime, timedelta
 
 HOME = os.path.expanduser("~/.claude")
 ROOT = os.path.expanduser(os.environ.get("TOKEN_USAGE_ROOT", os.path.join(HOME, "projects")))
 STATS = os.path.expanduser(os.environ.get("TOKEN_USAGE_STATS", os.path.join(HOME, "stats-cache.json")))
-CACHE = os.path.expanduser("~/.cache/claude-token-usage/cache-v5.json")
+CACHE = os.path.expanduser("~/.cache/claude-token-usage/cache-v6.json")
 start = time.time()
 
 # USD per million tokens: input, output, cache read. A cache write costs
@@ -82,13 +85,28 @@ def local(ts):
 
 
 def parse_file(path):
-    """One transcript: when it started and ended, its lines, and its usage by model."""
+    """One transcript: when it started and ended, its lines, its usage by model,
+    and, deduped by message id, its usage by prompt.
+
+    `m` counts every saved line of a reply, as /stats does. `u` and `pu` count
+    each reply once. A prompt is a message a person typed (or a scheduled
+    run) and everything up to the next one; other turns, like a background
+    task finishing, fold into the prompt before them. Subagent transcripts
+    keep the `promptId` of the prompt that started them.
+    """
     first = last = None
     lines = 0
     models = {}
+    deduped = {}   # model -> [in, out, read, write, write_1h], each reply once
+    seen = set()   # message ids already counted in `deduped`
     tools = {}
     replies = {}   # model -> set of message ids
     title = prompt = cwd = entry = origin = None
+    prompts = []   # {"t": text, "k": "h" | "s", "at": start, "end": last line}
+    pmap = {}      # promptId -> index in prompts
+    by_prompt = {} # index -> model -> [5]
+    current = -1
+    sub_pid = None
     try:
         fh = open(path, "rb")
     except OSError:
@@ -122,6 +140,24 @@ def parse_file(path):
                 first = when
             last = when
             lines += 1
+            pid = row.get("promptId")
+            if sub_pid is None and pid and row.get("isSidechain"):
+                sub_pid = pid
+            if row.get("type") == "user" and not row.get("isMeta") \
+                    and not row.get("isCompactSummary") and not row.get("isVisibleInTranscriptOnly"):
+                turn = row.get("turnOrigin")
+                text = prompt_text((row.get("message") or {}).get("content"))
+                same = pid and current >= 0 and pmap.get(pid) == current
+                if turn == "scheduled" and not same:
+                    prompts.append({"t": text or "Scheduled run", "k": "s", "at": stamp(when), "end": stamp(when)})
+                    current = len(prompts) - 1
+                elif text and not same and (turn in (None, "human", "sdk") or current < 0):
+                    prompts.append({"t": text, "k": "h", "at": stamp(when), "end": stamp(when)})
+                    current = len(prompts) - 1
+                if pid and current >= 0:
+                    pmap.setdefault(pid, current)
+            if current >= 0:
+                prompts[current]["end"] = stamp(when)
             if row.get("type") != "assistant":
                 continue
             msg = row.get("message")
@@ -142,6 +178,17 @@ def parse_file(path):
             acc[2] += int(u.get("cache_read_input_tokens") or 0)
             acc[3] += int(u.get("cache_creation_input_tokens") or 0)
             acc[4] += int(((u.get("cache_creation") or {}).get("ephemeral_1h_input_tokens")) or 0)
+            key = msg.get("id") or row.get("uuid")
+            if key in seen:
+                continue
+            seen.add(key)
+            q = quad5(u)
+            add(deduped.setdefault(model, [0, 0, 0, 0, 0]), q)
+            if current < 0 and not row.get("isSidechain"):
+                prompts.append({"t": None, "k": "h", "at": stamp(when), "end": stamp(when)})
+                current = 0
+            if current >= 0:
+                add(by_prompt.setdefault(str(current), {}).setdefault(model, [0, 0, 0, 0, 0]), q)
     if first is None:
         return None
     return {
@@ -150,7 +197,47 @@ def parse_file(path):
         "lines": lines, "m": models, "tools": tools,
         "replies": {k: len(v) for k, v in replies.items()},
         "title": title, "prompt": prompt, "cwd": cwd, "entry": entry, "origin": origin,
+        "u": deduped, "start": stamp(first), "end": stamp(last),
+        "prompts": prompts, "pmap": pmap, "pu": by_prompt, "pid": sub_pid,
     }
+
+
+def quad5(u):
+    return [
+        int(u.get("input_tokens") or 0),
+        int(u.get("output_tokens") or 0),
+        int(u.get("cache_read_input_tokens") or 0),
+        int(u.get("cache_creation_input_tokens") or 0),
+        int(((u.get("cache_creation") or {}).get("ephemeral_1h_input_tokens")) or 0),
+    ]
+
+
+def stamp(when):
+    """Local time to the second, without the offset: sorts as text."""
+    return when.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def prompt_text(content):
+    """What a person typed, or the slash command they ran; None for tool results and reminders."""
+    text = first_text(content)
+    if text:
+        return text
+    if isinstance(content, str):
+        raw = content
+    elif isinstance(content, list):
+        raw = " ".join(b.get("text") or "" for b in content if isinstance(b, dict) and b.get("type") == "text")
+    else:
+        return None
+    # Words after the reminders the app puts in front of a message.
+    rest = re.sub(r"<(system-reminder|local-command-[a-z]+)>.*?</\1>", " ", raw, flags=re.S).strip()
+    if rest and not rest.startswith("<"):
+        return " ".join(rest.split())[:90]
+    m = re.search(r"<command-name>\s*/?([^<]+?)\s*</command-name>", raw)
+    if not m:
+        return None
+    args = re.search(r"<command-args>([^<]*)</command-args>", raw)
+    words = " ".join(("/" + m.group(1) + " " + (args.group(1) if args else "")).split())
+    return words[:90]
 
 
 def first_text(content):
@@ -366,20 +453,64 @@ def main():
         sid = parts[-3] if is_sub else os.path.splitext(parts[-1])[0]
         c = chats.setdefault(sid, {"id": sid, "title": None, "prompt": None, "project": project,
                                    "surface": surface, "day": d, "m": {}, "tokens": 0, "cost": 0.0,
-                                   "subagents": 0, "msgs": 0})
-        c["tokens"] += tokens
-        c["cost"] += usd
+                                   "subagents": 0, "subCost": 0.0, "msgs": 0,
+                                   "start": f["start"], "end": f["end"], "main": None, "subs": []})
+        # Each reply once, so a chat's cost is close to the bill.
+        dtokens = sum(sum(q[:4]) for q in f["u"].values())
+        dusd = sum(cost(m, q[:4], ratio_1h(m)) for m, q in f["u"].items())
+        c["tokens"] += dtokens
+        c["cost"] += dusd
         c["msgs"] += f["lines"]
-        for model, q in f["m"].items():
+        c["end"] = max(c["end"], f["end"])
+        for model, q in f["u"].items():
             c["m"][model] = c["m"].get(model, 0) + sum(q[:4])
         if is_sub:
             c["subagents"] += 1
+            c["subCost"] += dusd
+            c["subs"].append(f)
         else:
             c["day"], c["project"], c["surface"] = d, project, surface
             c["title"], c["prompt"] = f.get("title"), f.get("prompt")
+            c["start"], c["main"] = f["start"], f
 
-    recent = sorted(days)[-31:] if days else []
     since = (datetime.now().astimezone() - timedelta(days=31)).strftime("%Y-%m-%d")
+
+    def prompts_of(c):
+        """The chat's prompts, each with its own replies and its subagents'."""
+        main_f = c["main"]
+        if not main_f or not main_f.get("prompts"):
+            return []
+        rows = [{"text": p["t"], "kind": p["k"], "at": p["at"], "end": p["end"],
+                 "tokens": 0, "cost": 0.0, "subagents": 0} for p in main_f["prompts"]]
+
+        def put_usage(i, by_model):
+            for model, q in by_model.items():
+                rows[i]["tokens"] += sum(q[:4])
+                rows[i]["cost"] += cost(model, q[:4], ratio_1h(model))
+
+        for k, by_model in (main_f.get("pu") or {}).items():
+            if int(k) < len(rows):
+                put_usage(int(k), by_model)
+        starts = [r["at"] for r in rows]
+        for sf in c["subs"]:
+            i = (main_f.get("pmap") or {}).get(sf.get("pid"))
+            if i is None:
+                # No promptId match: the last prompt that started before the subagent did.
+                i = max([j for j, at in enumerate(starts) if at <= sf["start"]] or [0])
+            put_usage(i, sf["u"])
+            rows[i]["subagents"] += 1
+            rows[i]["end"] = max(rows[i]["end"], sf["end"])
+        out = []
+        for r in rows:
+            if not r["tokens"] and r["text"] is None:
+                continue
+            r["text"] = r["text"] or "(no prompt)"
+            r["ms"] = int((datetime.fromisoformat(r["end"]) - datetime.fromisoformat(r["at"])).total_seconds() * 1000)
+            r["cost"] = round(r["cost"], 4)
+            del r["end"]
+            out.append(r)
+        return out
+
     out_chats = []
     for c in chats.values():
         if not c["tokens"]:
@@ -387,12 +518,15 @@ def main():
         c["model"] = max(c["m"], key=c["m"].get) if c["m"] else "?"
         c["title"] = c["title"] or c["prompt"] or "Untitled chat"
         c["cost"] = round(c["cost"], 4)
-        del c["m"], c["prompt"]
+        c["subCost"] = round(c["subCost"], 4)
+        if c["day"] >= since:
+            c["prompts"] = prompts_of(c)
+        c["promptCount"] = len((c["main"] or {}).get("prompts") or [])
+        del c["m"], c["prompt"], c["main"], c["subs"]
         out_chats.append(c)
     out_chats.sort(key=lambda c: -c["tokens"])
     keep = [c for c in out_chats if c["day"] >= since]
     keep += [c for c in out_chats if c["day"] < since][:40]
-    del recent
 
     for e in days.values():
         e["c"] = round(e["c"], 4)

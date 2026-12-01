@@ -1,16 +1,19 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { Breakdown, Chat, Day, Meta, Quad, Range, Tab, Usage } from '../types'
+import type { Breakdown, Chat, Day, Meta, Prompt, Quad, Range, SessionSort, Tab, Usage } from '../types'
 
 const PANE = 'token-usage'
 const TITLE = 'Token usage'
 const REFRESH_MS = 5 * 60 * 1000
+/** Sessions the Sessions tab adds per "Show more", and prompts an open session shows at first. */
+const SESSION_PAGE = 20
+const PROMPT_PAGE = 15
 
 // Change the tag when Usage's fields change: it declines what an earlier
 // version stored, which outlives a reload.
 const usage = atom({ plugin: 'token-usage', key: 'usage' } as const, null, {
-  shape: 'usage-5',
+  shape: 'usage-6',
 })
 const status = atom({ plugin: 'token-usage', key: 'status' } as const, {
   isLoading: false,
@@ -21,6 +24,10 @@ const rangeAtom = atom({ plugin: 'token-usage', key: 'range' } as const, 'all' a
 const breakdownAtom = atom({ plugin: 'token-usage', key: 'breakdown' } as const, 'feature' as Breakdown)
 const openProjectAtom = atom({ plugin: 'token-usage', key: 'openProject' } as const, null as string | null)
 const projectRowsAtom = atom({ plugin: 'token-usage', key: 'projectRows' } as const, 6)
+const sessionSortAtom = atom({ plugin: 'token-usage', key: 'sessionSort' } as const, 'recent' as SessionSort)
+const sessionRowsAtom = atom({ plugin: 'token-usage', key: 'sessionRows' } as const, SESSION_PAGE)
+const openSessionAtom = atom({ plugin: 'token-usage', key: 'openSession' } as const, null as string | null)
+const promptRowsAtom = atom({ plugin: 'token-usage', key: 'promptRows' } as const, PROMPT_PAGE)
 
 const EMPTY = '#55555a'
 const BLUES = ['#c6e0ff', '#8ec1ff', '#4f97ff', '#1a62f0'] as const
@@ -755,6 +762,35 @@ export const projectInfo = (chats: Chat[]) => {
   }
 }
 
+/** The Sessions tab's list: the range's chats, latest activity first or most expensive first. */
+export const sessionsIn = (data: Usage, range: Range, sort: SessionSort): Chat[] => {
+  const chats = chatsIn(data, range)
+  if (sort === 'cost') return chats.sort((a, b) => b.cost - a.cost)
+  const last = (c: Chat) => c.end ?? c.start ?? c.day
+  return chats.sort((a, b) => (last(a) < last(b) ? 1 : last(a) > last(b) ? -1 : 0))
+}
+
+/** "Dec 1 · Opus 5.5 · 2 prompts · incl. 80 subagents · $44.80" under a session's title. */
+export const sessionLine = (c: Chat): string => {
+  const parts = [c.project, shortDate(c.day), prettyModel(c.model)]
+  const n = c.promptCount ?? c.prompts?.length
+  if (n) parts.push(`${n} prompt${n === 1 ? '' : 's'}`)
+  if (c.subagents) {
+    parts.push(`incl. ${commas(c.subagents)} subagent${c.subagents === 1 ? '' : 's'} · ${usd(c.subCost ?? 0)}`)
+  }
+  return parts.join(' · ')
+}
+
+/** "21:01 · 27m · 11 subagents" under a prompt's text. */
+export const promptLine = (p: Prompt, day: string): string => {
+  const date = p.at.slice(0, 10)
+  const parts = [`${date === day ? '' : `${shortDate(date)} `}${p.at.slice(11, 16)}`]
+  if (p.ms >= 60_000) parts.push(duration(p.ms))
+  if (p.subagents) parts.push(`${commas(p.subagents)} subagent${p.subagents === 1 ? '' : 's'}`)
+  if (p.kind === 's') parts.push('scheduled')
+  return parts.join(' · ')
+}
+
 export const pct = (share: number) => {
   const p = share * 100
   return p > 0 && p < 0.01 ? '<0.01%' : `${p.toFixed(2)}%`
@@ -845,6 +881,10 @@ export const register: Register = on => {
     const breakdown = await read($, breakdownAtom)
     const openProject = await read($, openProjectAtom)
     const projectRows = await read($, projectRowsAtom)
+    const sessionSort = await read($, sessionSortAtom)
+    const sessionRows = await read($, sessionRowsAtom)
+    const openSession = await read($, openSessionAtom)
+    const promptRows = await read($, promptRowsAtom)
     const cols = Math.max(24, e.props.bodyColumns ?? 40)
 
     const refreshButton = (
@@ -1266,6 +1306,112 @@ export const register: Register = on => {
       </Box>
     )
 
+    // Sessions: every chat of the range with its cost; a chat opens to its prompts.
+    const sessions = sessionsIn(data, range, sessionSort)
+    const sessionsCost = sessions.reduce((n, c) => n + c.cost, 0)
+    const sortButton = (id: SessionSort, label: string) => (
+      <Button
+        key={`sort-${id}`}
+        label={label}
+        plain
+        dimColor={sessionSort !== id}
+        onPress={() => void update($, sessionSortAtom, () => id)}
+      />
+    )
+    const titleRoom = Math.max(10, inner - 2 * COL - 6)
+    const promptList = (c: Chat) => {
+      if (!c.prompts) {
+        return <Text dimColor>Prompt detail is kept for the last 31 days only.</Text>
+      }
+      if (c.prompts.length === 0) return <Text dimColor>No prompts found in this chat.</Text>
+      return (
+        <Box flexDirection="column" gap={1}>
+          {c.prompts.slice(0, promptRows).map(pr => (
+            <Box flexDirection="column">
+              {tableRow(
+                <Text wrap="truncate-end">{pr.text}</Text>,
+                <Text>~{usd(pr.cost)}</Text>,
+                <Text dimColor>{fmt(pr.tokens)}</Text>,
+              )}
+              <Text dimColor wrap="truncate-end">
+                {promptLine(pr, c.day)}
+              </Text>
+            </Box>
+          ))}
+          {c.prompts.length > promptRows && (
+            <Button
+              key="prompts-more"
+              label={`+${c.prompts.length - promptRows} more prompts`}
+              plain
+              dimColor
+              onPress={() => void update($, promptRowsAtom, () => c.prompts?.length ?? PROMPT_PAGE)}
+            />
+          )}
+        </Box>
+      )
+    }
+    const sessionTable = (
+      <Box flexDirection="column">
+        {tableRow(<Text dimColor>Session</Text>, <Text dimColor>Cost</Text>, <Text dimColor>Tokens</Text>)}
+        {sessions.length === 0 && [rule('rule-s-empty'), <Text dimColor>No sessions in this range.</Text>]}
+        {sessions.slice(0, sessionRows).map(c => {
+          const isOpen = openSession === c.id
+          return (
+            <Box flexDirection="column">
+              {rule(`rule-s-${c.id}`)}
+              {tableRow(
+                <Button
+                  key={`session-${c.id}`}
+                  plain
+                  label={`${isOpen ? '▾' : '▸'} ${truncate(c.title, titleRoom)}`}
+                  onPress={() => {
+                    void update($, promptRowsAtom, () => PROMPT_PAGE)
+                    void update($, openSessionAtom, cur => (cur === c.id ? null : c.id))
+                  }}
+                />,
+                <Text>~{usd(c.cost)}</Text>,
+                <Text>{fmt(c.tokens)}</Text>,
+              )}
+              <Box paddingLeft={2}>
+                <Text dimColor wrap="truncate-end">
+                  {sessionLine(c)}
+                </Text>
+              </Box>
+              {isOpen && (
+                <Box flexDirection="column" paddingLeft={2} marginTop={1} marginBottom={1}>
+                  {promptList(c)}
+                </Box>
+              )}
+            </Box>
+          )
+        })}
+        {sessions.length > sessionRows && [
+          rule('rule-s-more'),
+          <Button
+            key="sessions-more"
+            label={`Show ${Math.min(SESSION_PAGE, sessions.length - sessionRows)} more`}
+            plain
+            dimColor
+            onPress={() => void update($, sessionRowsAtom, n => n + SESSION_PAGE)}
+          />,
+        ]}
+      </Box>
+    )
+    const sessionsTab = (
+      <Box flexDirection="column" gap={1}>
+        {panel(
+          'Sessions',
+          `~${usd(sessionsCost)}`,
+          'Click a session to see what each prompt cost, subagents included. Each reply is counted once, so these run lower than the Overview, which counts like /stats.',
+          <Box flexDirection="row" gap={2}>
+            {sortButton('recent', 'Recent')}
+            {sortButton('cost', 'Cost')}
+          </Box>,
+          sessionTable,
+        )}
+      </Box>
+    )
+
     const time = new Date(data.updatedAt).toTimeString().slice(0, 5)
 
     return (
@@ -1274,6 +1420,7 @@ export const register: Register = on => {
           <Box flexDirection="row" gap={1}>
             {tabButton('overview', 'Overview')}
             {tabButton('models', 'Models')}
+            {tabButton('sessions', 'Sessions')}
             {tabButton('analytics', 'Analytics')}
           </Box>
           <Box flexDirection="row" gap={1}>
@@ -1282,7 +1429,7 @@ export const register: Register = on => {
             {rangeButton('7d', '7d')}
           </Box>
         </Box>
-        {tab === 'overview' ? overview : tab === 'models' ? models : analytics}
+        {tab === 'overview' ? overview : tab === 'models' ? models : tab === 'sessions' ? sessionsTab : analytics}
         <Box flexDirection="row" gap={1} alignItems="center">
           <Text dimColor>{error ? `Refresh failed: ${error}` : `Updated ${time}`}</Text>
           {refreshButton}

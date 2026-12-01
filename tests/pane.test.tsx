@@ -15,11 +15,14 @@ import {
   pace,
   pct,
   prettyModel,
+  promptLine,
+  sessionLine,
+  sessionsIn,
   scaled,
   series,
   summarize,
 } from '../hooks/register'
-import type { Chat, Day, Quad, Usage } from '../types'
+import type { Chat, Day, Prompt, Quad, Usage } from '../types'
 
 const PANE = {
   plugin: 'token-usage',
@@ -64,7 +67,25 @@ const chat = (id: string, title: string, d: string, tokens: number): Chat => ({
   id, title, project: 'my-app', surface: 'Desktop app', day: d, model: 'claude-opus-5-5',
   tokens, cost: 3, subagents: 2, msgs: 40,
 })
-const CHATS = [chat('a', 'Add dark mode toggle', '2026-11-10', 1_200_000), chat('b', 'Old audit', '2026-10-01', 900_000)]
+const prompt = (text: string, at: string, cost: number, subagents = 0, ms = 0): Prompt => ({
+  text, kind: 'h', at, ms, tokens: cost * 100_000, cost, subagents,
+})
+const CHATS: Chat[] = [
+  {
+    ...chat('a', 'Add dark mode toggle', '2026-11-10', 1_200_000),
+    start: '2026-11-10T09:00:00', end: '2026-11-10T10:30:00', subCost: 1.5, promptCount: 2,
+    prompts: [
+      prompt('Make the intro video', '2026-11-10T09:00:00', 2, 2, 27 * 60_000),
+      prompt('Try again', '2026-11-10T10:00:00', 1),
+    ],
+  },
+  { ...chat('b', 'Old audit', '2026-10-01', 900_000), cost: 8, end: '2026-10-01T12:00:00' },
+  {
+    ...chat('c', 'Render episode 2', '2026-11-09', 300_000),
+    cost: 5, subagents: 0, end: '2026-11-10T11:00:00', promptCount: 17,
+    prompts: Array.from({ length: 17 }, (_, i) => prompt(`step ${i + 1}`, `2026-11-09T2${i % 10}:00:00`, 0.25)),
+  },
+]
 const DATA: Usage = { today: '2026-11-10', meta: META, days: DAYS, chats: CHATS, updatedAt: 0 }
 const OUTPUT = JSON.stringify({ today: DATA.today, meta: META, days: DAYS, chats: CHATS })
 const ran = (exitCode: number, stdout: string, stderr: string) => ({
@@ -174,20 +195,31 @@ test('breakdowns scale to the day and bucket by the range', () => {
 })
 
 test('top chats keep to the range', () => {
-  expect(chatsIn(DATA, '7d').map(c => c.id)).toEqual(['a'])
-  expect(chatsIn(DATA, 'all').map(c => c.id)).toEqual(['a', 'b'])
+  expect(chatsIn(DATA, '7d').map(c => c.id)).toEqual(['a', 'c'])
+  expect(chatsIn(DATA, 'all').map(c => c.id)).toEqual(['a', 'b', 'c'])
   const projects = projectsIn(DATA, 'all')
   expect(projects.map(p => [p.name, p.tokens, p.chats.length])).toEqual([
     ['Older logs', 3_700_000, 0],
-    ['my-app', 1_500_000, 2],
+    ['my-app', 1_500_000, 3],
   ])
-  expect(projectsIn(DATA, '7d')[1]?.chats.map(c => c.id)).toEqual(['a'])
+  expect(projectsIn(DATA, '7d')[1]?.chats.map(c => c.id)).toEqual(['a', 'c'])
   expect(projectInfo(projects[1]!.chats)).toEqual({
-    chats: 2, subagents: 4, model: 'claude-opus-5-5', surface: 'Desktop app', last: '2026-11-10',
+    chats: 3, subagents: 4, model: 'claude-opus-5-5', surface: 'Desktop app', last: '2026-11-10',
   })
   expect(projectInfo([]).model).toBeUndefined()
   expect(pct(0.0331)).toBe('3.31%')
   expect(pct(0.00001)).toBe('<0.01%')
+})
+
+test('sessions sort by latest activity or cost, and describe their prompts', () => {
+  expect(sessionsIn(DATA, 'all', 'recent').map(c => c.id)).toEqual(['c', 'a', 'b'])
+  expect(sessionsIn(DATA, 'all', 'cost').map(c => c.id)).toEqual(['b', 'c', 'a'])
+  expect(sessionsIn(DATA, '7d', 'cost').map(c => c.id)).toEqual(['c', 'a'])
+  expect(sessionLine(CHATS[0]!)).toBe('my-app · Nov 10 · Opus 5.5 · 2 prompts · incl. 2 subagents · $1.50')
+  expect(sessionLine(CHATS[1]!)).toBe('my-app · Oct 1 · Opus 5.5 · incl. 2 subagents · $0.00')
+  expect(promptLine(CHATS[0]!.prompts![0]!, '2026-11-10')).toBe('09:00 · 27m · 2 subagents')
+  expect(promptLine(CHATS[0]!.prompts![1]!, '2026-11-09')).toBe('Nov 10 10:00')
+  expect(promptLine({ ...CHATS[0]!.prompts![1]!, kind: 's', subagents: 1 }, '2026-11-10')).toBe('10:00 · 1 subagent · scheduled')
 })
 
 const start = async ($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], output: ReturnType<typeof ran>) => {
@@ -254,11 +286,44 @@ test('the analytics tab draws its charts and opens a project', async ($, on) => 
     expect(await ui.find({ type: 'Text', text: /^28\.8%$/ })).toBeDefined()
     await ui.press({ key: 'project-my-app' })
     expect(await ui.find({ type: 'Text', text: /^Add dark mode toggle$/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /^2 · 4 subagents$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^3 · 4 subagents$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^Desktop app$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^Old audit$/ })).toBeDefined()
     await ui.press({ key: 'project-my-app' })
     expect(await ui.find({ type: 'Text', text: /^Old audit$/ })).toBeUndefined()
+    await ui.press({ key: 'tab-overview' })
+    await ui.unmount()
+  }
+})
+
+test('the sessions tab lists chats and opens one to its prompts', async ($, on) => {
+  await start($, on, ran(0, OUTPUT, ''))
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'tab-sessions' })
+    expect(await ui.find({ type: 'Text', text: /^Sessions$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^~\$16\.00$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^my-app · Nov 10 · Opus 5\.5 · 2 prompts/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^Make the intro video$/ })).toBeUndefined()
+
+    await ui.press({ key: 'session-a' })
+    expect(await ui.find({ type: 'Text', text: /^Make the intro video$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^~\$2\.00$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^09:00 · 27m · 2 subagents$/ })).toBeDefined()
+
+    // a long chat shows 15 prompts, then the rest on request
+    await ui.press({ key: 'session-c' })
+    expect(await ui.find({ type: 'Text', text: /^Make the intro video$/ })).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: /^step 15$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^step 16$/ })).toBeUndefined()
+    await ui.press({ key: 'prompts-more' })
+    expect(await ui.find({ type: 'Text', text: /^step 17$/ })).toBeDefined()
+
+    // older chats keep totals only
+    await ui.press({ key: 'session-b' })
+    expect(await ui.find({ type: 'Text', text: /last 31 days only/ })).toBeDefined()
+    await ui.press({ key: 'session-b' })
+    await ui.press({ key: 'sort-cost' })
     await ui.press({ key: 'tab-overview' })
     await ui.unmount()
   }
