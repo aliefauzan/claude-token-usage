@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""Claude Code usage by local day, counted the way /stats counts it.
+"""Claude Code usage by local day, each reply counted once.
 
 /stats reads ~/.claude/stats-cache.json, which Claude Code keeps up to its
-`lastComputedDate`, and counts later days from the transcripts. Its rules:
-every transcript line that carries usage is added (a reply saved as several
-lines counts once per line), subagent transcripts included, and each
-transcript's whole usage is filed under the local day its session started.
-This script does the same: days up to `lastComputedDate` come from the cache
-file, later days from the transcripts under ~/.claude/projects.
+`lastComputedDate`, and counts later days from the transcripts. It adds every
+transcript line that carries usage, so a reply saved as several lines counts
+once per line: about twice what the API bills. This script counts each reply
+once (by message id), subagent transcripts included, and files each
+transcript's whole usage under the local day its session started, as /stats
+does.
 
-The cache file has one token total per model per day; the split into input,
-output, cache read and cache write is taken from that day's transcripts where
-they still exist, else from the model's all-time split in the cache file.
+Days come from the transcripts under ~/.claude/projects. On a day up to
+`lastComputedDate`, the sessions whose transcripts are gone are taken from
+the cache file instead: its total less what the remaining transcripts hold,
+counted the /stats way. A day where that is 2% or more is marked "x": 1. The
+cache file has one token total per model per day; the split into input,
+output, cache read and cache write is taken from that day's transcripts
+where they still exist, else from the model's all-time split in the cache
+file.
 
 Prints JSON:
   {"today": "YYYY-MM-DD",
@@ -22,6 +27,7 @@ Prints JSON:
        "msgs": messages, "sess": sessions, "h": {"hour": sessions started},
        "m": {"model": [input, output, cache_read, cache_write]},
        "c": estimated USD at API list prices, "mc": {"model": USD},
+       "x": 1 on a day partly taken from the cache file, counted the /stats way,
        "f" / "p" / "s": {"feature" / "project" / "surface": tokens} from the
            transcripts (shares of the day; days with no transcripts lack them),
        "tl": {"tool": calls}, "r": {"model": replies}}},
@@ -330,7 +336,8 @@ def main():
     last = stats.get("lastComputedDate") or ""
 
     # What the transcripts hold, filed under each session's start day.
-    by_day = {}      # day -> model -> [in, out, read, write, write_1h]
+    by_day = {}      # day -> model -> [in, out, read, write, write_1h], every saved line
+    by_day_u = {}    # the same with each reply counted once
     live = {}        # day -> {"msgs", "sess", "h"} for days after `last`
     share_1h = {}    # model -> [write_1h, write]
     longest = 0
@@ -341,6 +348,9 @@ def main():
         models = by_day.setdefault(day, {})
         for model, q in f["m"].items():
             add(models.setdefault(model, [0, 0, 0, 0, 0]), q)
+        once = by_day_u.setdefault(day, {})
+        for model, q in f["u"].items():
+            add(once.setdefault(model, [0, 0, 0, 0, 0]), q)
             s = share_1h.setdefault(model, [0, 0])
             s[0] += q[4]
             s[1] += q[3]
@@ -390,13 +400,26 @@ def main():
         e["c"] += usd
         e["mc"][model] = e["mc"].get(model, 0.0) + usd
 
-    # Days up to `last`: the cache file /stats reads.
+    # Days up to `last`: what the transcripts still hold, each reply once;
+    # the rest of the day the cache file /stats reads has (sessions whose
+    # transcripts are gone) as the cache file counts it, every saved line.
+    # A day where that rest is 2% or more is marked "x".
     for row in stats.get("dailyModelTokens") or []:
         d = row.get("date")
         if not d or d > last:
             continue
-        for model, total in (row.get("tokensByModel") or {}).items():
-            put(d, model, split(int(total), by_day.get(d, {}).get(model), model_split.get(model)))
+        cached = {m: int(v) for m, v in (row.get("tokensByModel") or {}).items()}
+        lines = by_day.get(d, {})
+        rest = 0
+        for model in set(cached) | set(by_day_u.get(d, {})):
+            if model in by_day_u.get(d, {}):
+                put(d, model, by_day_u[d][model][:4])
+            gone = cached.get(model, 0) - sum((lines.get(model) or [0])[:4])
+            if gone > 0:
+                put(d, model, split(gone, lines.get(model), model_split.get(model)))
+                rest += gone
+        if cached and rest >= 0.02 * sum(cached.values()):
+            day_of(d)["x"] = 1
     for row in stats.get("dailyActivity") or []:
         d = row.get("date")
         if not d or d > last:
@@ -404,7 +427,7 @@ def main():
         e = day_of(d)
         e["msgs"] = int(row.get("messageCount") or 0)
         e["sess"] = int(row.get("sessionCount") or 0)
-    for d, models in by_day.items():
+    for d, models in by_day_u.items():
         if d <= last or not d:
             continue
         for model, q in models.items():
@@ -428,8 +451,7 @@ def main():
         if d not in days:
             continue
         e = days[d]
-        tokens = sum(sum(q[:4]) for q in f["m"].values())
-        usd = sum(cost(m, q[:4], ratio_1h(m)) for m, q in f["m"].items())
+        tokens = sum(sum(q[:4]) for q in f["u"].values())
         if is_sub:
             feature = "Subagents"
         elif f.get("origin") == "scheduled":

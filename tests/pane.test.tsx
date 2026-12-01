@@ -8,6 +8,8 @@ import {
   projectInfo,
   projectsIn,
   compareLabel,
+  dayLabel,
+  statsCountedDays,
   heatmapCells,
   heatmapRaster,
   heatmapSvg,
@@ -54,7 +56,7 @@ const DAYS: Record<string, Day> = {
   },
   '2026-11-09': day([0, 100_000, 0, 0], 5, 2, '22', 'claude-opus-5-5', 2),
   '2026-11-08': day([0, 100_000, 2_500_000, 0], 3, 1, '9', 'claude-sonnet-5-5', 5),
-  '2026-10-01': day([0, 1_000_000, 0, 0], 4, 1, '9', 'claude-sonnet-5-5', 20),
+  '2026-10-01': { ...day([0, 1_000_000, 0, 0], 4, 1, '9', 'claude-sonnet-5-5', 20), x: 1 },
 }
 const META = {
   firstDay: '2026-10-01',
@@ -145,6 +147,10 @@ test('the heatmap ends on today, labels months and every day', () => {
   const svg = heatmapSvg(DATA, 4)
   expect(svg).toContain('Tue, Nov 10, 2026 &#183; 1.5M tokens &#183; ~$10.00')
   expect(svg).toContain('Sun, Nov 1, 2026 &#183; no usage')
+  expect(svg).not.toContain('Tue, Nov 10, 2026 &#183; 1.5M tokens &#183; ~$10.00 &#183;')
+  expect(dayLabel(DATA, '2026-10-01')).toBe('Thu, Oct 1, 2026 &#183; 1.0M tokens &#183; ~$20.00 &#183; partly counted like /stats')
+  expect(statsCountedDays(DATA, 'all')).toBe(1)
+  expect(statsCountedDays(DATA, '30d')).toBe(0)
   expect(svg).toContain('class="today"')
   expect(svg).toContain('>Less<')
   expect(svg).toContain('>Mon<')
@@ -248,6 +254,7 @@ test('the overview leads with total tokens, cost and pace', async ($, on) => {
     expect(await ui.find({ type: 'Text', text: /^6d 3h 7m$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^Nov 10$/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /^3 days$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /^Each reply counted once.* 1 day in this range is partly counted like \/stats/ })).toBeDefined()
     await ui.unmount()
   }
 
@@ -256,6 +263,9 @@ test('the overview leads with total tokens, cost and pace', async ($, on) => {
   expect((await ui.find({ type: 'Text', text: /^Sonnet 5\.5$/ }))?.text).toBe('Sonnet 5.5')
   await ui.press({ key: 'range-7d' })
   expect((await ui.find({ type: 'Text', text: /^Opus 5\.5$/ }))?.text).toBe('Opus 5.5')
+  await ui.press({ key: 'tab-overview' })
+  expect(await ui.find({ type: 'Text', text: /partly counted like/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^Each reply counted once/ })).toBeDefined()
   await ui.unmount()
 })
 

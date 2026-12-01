@@ -298,9 +298,14 @@ export const dayLabel = (data: Usage, date: string): string => {
   const day = data.days[date]
   if (!day || !isActive(day)) return `${longDate(date)} &#183; no usage`
   return (
-    `${longDate(date)} &#183; ${fmt(sum(day.t))} tokens &#183; ~${usd(day.c ?? 0)}`
+    `${longDate(date)} &#183; ${fmt(sum(day.t))} tokens &#183; ~${usd(day.c ?? 0)}` +
+    (day.x ? ' &#183; partly counted like /stats' : '')
   )
 }
+
+/** Days in the range partly counted like /stats, as their transcripts are gone. */
+export const statsCountedDays = (data: Usage, range: Range): number =>
+  lastDays(data.today, spanOf(data, range)).filter(d => data.days[d]?.x).length
 
 /**
  * The heatmap as SVG markup for the graphical surfaces: month names on top,
@@ -994,6 +999,16 @@ export const register: Register = on => {
       }
     }
 
+    const oldDays = statsCountedDays(data, range)
+    const countNote = (
+      <Text dimColor wrap="wrap">
+        Each reply counted once, close to what the API bills; /stats counts every saved line of a reply.
+        {oldDays
+          ? ` ${oldDays} day${oldDays === 1 ? '' : 's'} in this range ${oldDays === 1 ? 'is' : 'are'} partly counted like /stats, as some transcripts are gone.`
+          : ''}
+      </Text>
+    )
+
     const total = sum(s.tokens)
     const book = BOOKS[Number(data.today.slice(8, 10)) % BOOKS.length] ?? BOOKS[0]!
     const times = Math.round(total / book[1])
@@ -1049,6 +1064,7 @@ export const register: Register = on => {
           </Text>
         </Box>
         {heatmap}
+        {countNote}
         {footer}
       </Box>
     )
@@ -1402,7 +1418,7 @@ export const register: Register = on => {
         {panel(
           'Sessions',
           `~${usd(sessionsCost)}`,
-          'Click a session to see what each prompt cost, subagents included. Each reply is counted once, so these run lower than the Overview, which counts like /stats.',
+          'Click a session to see what each prompt cost, subagents included.',
           <Box flexDirection="row" gap={2}>
             {sortButton('recent', 'Recent')}
             {sortButton('cost', 'Cost')}
