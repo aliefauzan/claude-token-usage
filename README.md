@@ -1,6 +1,6 @@
 # token-usage
 
-A Claude Code mod: a pane beside the chat with your daily and monthly token usage, each reply counted once, close to what the API bills (`/stats` counts every saved line of a reply, about twice as much).
+A Claude Code mod: a pane beside the chat with your daily and monthly token usage, counted as `/stats` counts it, so the totals match `/stats` even before it refreshes its cache. The Sessions tab counts each reply once instead, closer to what the API bills, so its figures run lower.
 
 - **Overview**: today and this month (tokens, estimated cost, pace), range stats like `/stats`, and a GitHub-style heatmap.
 - **Models**: estimated cost and share per model.

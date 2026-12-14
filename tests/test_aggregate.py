@@ -64,6 +64,32 @@ class DayTest(unittest.TestCase):
         self.assertEqual(sorted(data["days"]), ["2026-11-24", "2026-11-25"])
 
 
+class TokenTest(unittest.TestCase):
+    def test_a_reply_saved_as_two_lines_counts_twice_as_stats_does(self):
+        data = run({"a": [line("user", "2026-12-02T07:00:00Z", message={"content": "hi"}),
+                          reply("2026-12-02T07:00:01Z", "m1"),
+                          reply("2026-12-02T07:00:02Z", "m1")]})
+        self.assertEqual(data["days"]["2026-12-02"]["t"], [2, 20, 0, 0])
+
+    def test_a_cached_day_takes_the_cache_total_whatever_the_transcripts_hold(self):
+        stats = {"lastComputedDate": "2026-12-02",
+                 "dailyActivity": [{"date": "2026-12-02", "messageCount": 3, "sessionCount": 1}],
+                 "dailyModelTokens": [{"date": "2026-12-02", "tokensByModel": {"claude-opus-5-5": 50}}]}
+        data = run({"a": [line("user", "2026-12-02T07:00:00Z", message={"content": "hi"}),
+                          reply("2026-12-02T07:00:01Z", "m1", out=9)]}, stats)
+        day = data["days"]["2026-12-02"]
+        self.assertEqual(sum(day["t"]), 50)
+        # Split in the transcripts' proportions: 1 input to 9 output.
+        self.assertEqual(day["t"], [5, 45, 0, 0])
+        self.assertNotIn("x", day)
+
+    def test_a_chat_still_counts_each_reply_once(self):
+        data = run({"a": [line("user", "2026-12-02T07:00:00Z", message={"content": "hi"}),
+                          reply("2026-12-02T07:00:01Z", "m1"),
+                          reply("2026-12-02T07:00:02Z", "m1")]})
+        self.assertEqual(data["chats"][0]["tokens"], 11)
+
+
 class SessionTest(unittest.TestCase):
     def test_queue_operation_does_not_stretch_a_session(self):
         data = run({"a": [line("queue-operation", "2026-12-02T06:58:43Z"),

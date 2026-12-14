@@ -2,9 +2,9 @@
 export type Quad = [number, number, number, number]
 
 /**
- * One local day of usage: a session's whole usage under the day it started,
- * as /stats files it, but each reply counted once where /stats counts every
- * saved line of it.
+ * One day of usage as /stats counts it: a session's whole usage under the
+ * UTC day it started, every saved line of a reply. Days ~/.claude/stats-cache.json
+ * covers take its totals.
  */
 export type Day = {
   /** Tokens. */
@@ -21,12 +21,6 @@ export type Day = {
   c: number
   /** Estimated USD by model. */
   mc: Record<string, number>
-  /**
-   * 1 when 2% or more of the day comes from ~/.claude/stats-cache.json
-   * because its transcripts are gone: that part is counted as /stats counts
-   * it, every saved line of a reply.
-   */
-  x?: 1
   /**
    * Transcript tokens by feature (Chats, Subagents, Scheduled), project and
    * surface: shares of the day, as the cache file keeps no such split. Absent
