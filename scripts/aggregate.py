@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Claude Code usage by local day, each reply counted once.
+"""Claude Code usage by day (UTC, as /stats keeps them), each reply counted once.
 
 /stats reads ~/.claude/stats-cache.json, which Claude Code keeps up to its
 `lastComputedDate`, and counts later days from the transcripts. It adds every
 transcript line that carries usage, so a reply saved as several lines counts
 once per line: about twice what the API bills. This script counts each reply
 once (by message id), subagent transcripts included, and files each
-transcript's whole usage under the local day its session started, as /stats
-does.
+transcript's whole usage under the day its session started, as /stats
+does. /stats takes that day in UTC (and the start hour in local time), so
+this script does too: a day here is the same day /stats and its cache file
+mean, and the days it reads from the transcripts join the cache file's days
+without a gap or an overlap. A session runs from its earliest to its latest
+line, and its messages are its lines, leaving out the bookkeeping lines
+/stats leaves out (queue operations, API requests, file-history deltas).
 
 Days come from the transcripts under ~/.claude/projects. On a day up to
 `lastComputedDate`, the sessions whose transcripts are gone are taken from
@@ -40,12 +45,14 @@ Prints JSON:
 A per-file cache keyed on size + mtime makes refreshes incremental.
 """
 import json, os, re, time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 HOME = os.path.expanduser("~/.claude")
 ROOT = os.path.expanduser(os.environ.get("TOKEN_USAGE_ROOT", os.path.join(HOME, "projects")))
 STATS = os.path.expanduser(os.environ.get("TOKEN_USAGE_STATS", os.path.join(HOME, "stats-cache.json")))
-CACHE = os.path.expanduser("~/.cache/claude-token-usage/cache-v6.json")
+CACHE = os.path.expanduser(os.environ.get("TOKEN_USAGE_CACHE", "~/.cache/claude-token-usage/cache-v7.json"))
+# Lines /stats does not count as messages, nor as the start or end of a session.
+BOOKKEEPING = {"queue-operation", "api-request", "api-request-shape", "file-history-delta"}
 start = time.time()
 
 # USD per million tokens: input, output, cache read. A cache write costs
@@ -100,7 +107,7 @@ def parse_file(path):
     task finishing, fold into the prompt before them. Subagent transcripts
     keep the `promptId` of the prompt that started them.
     """
-    first = last = None
+    first = last = None  # earliest and latest counted line
     lines = 0
     models = {}
     deduped = {}   # model -> [in, out, read, write, write_1h], each reply once
@@ -142,10 +149,11 @@ def parse_file(path):
             when = local(row.get("timestamp"))
             if when is None:
                 continue
-            if first is None:
-                first = when
-            last = when
-            lines += 1
+            if row.get("type") not in BOOKKEEPING:
+                # Lines are not always in time order: a session runs from its earliest to its latest.
+                first = when if first is None or when < first else first
+                last = when if last is None or when > last else last
+                lines += 1
             pid = row.get("promptId")
             if sub_pid is None and pid and row.get("isSidechain"):
                 sub_pid = pid
@@ -198,7 +206,7 @@ def parse_file(path):
     if first is None:
         return None
     return {
-        "day": first.strftime("%Y-%m-%d"), "hour": first.hour,
+        "day": utc_day(first), "hour": first.hour,
         "ms": int((last - first).total_seconds() * 1000),
         "lines": lines, "m": models, "tools": tools,
         "replies": {k: len(v) for k, v in replies.items()},
@@ -216,6 +224,11 @@ def quad5(u):
         int(u.get("cache_creation_input_tokens") or 0),
         int(((u.get("cache_creation") or {}).get("ephemeral_1h_input_tokens")) or 0),
     ]
+
+
+def utc_day(when):
+    """The day /stats files a session under: its start, in UTC."""
+    return when.astimezone(timezone.utc).strftime("%Y-%m-%d")
 
 
 def stamp(when):
@@ -356,8 +369,9 @@ def main():
             s[1] += q[3]
         if day > last:
             d = live.setdefault(day, {"msgs": 0, "sess": 0, "h": {}})
-            d["msgs"] += f["lines"]
             if not is_sub:
+                # /stats counts a subagent's lines in neither messages nor sessions.
+                d["msgs"] += f["lines"]
                 d["sess"] += 1
                 hour = str(f["hour"])
                 d["h"][hour] = d["h"].get(hour, 0) + 1
@@ -495,7 +509,7 @@ def main():
             c["title"], c["prompt"] = f.get("title"), f.get("prompt")
             c["start"], c["main"] = f["start"], f
 
-    since = (datetime.now().astimezone() - timedelta(days=31)).strftime("%Y-%m-%d")
+    since = utc_day(datetime.now(timezone.utc) - timedelta(days=31))
 
     def prompts_of(c):
         """The chat's prompts, each with its own replies and its subagents'."""
@@ -566,7 +580,7 @@ def main():
     longest = max(longest, int((stats.get("longestSession") or {}).get("duration") or 0))
 
     print(json.dumps({
-        "today": datetime.now().strftime("%Y-%m-%d"),
+        "today": utc_day(datetime.now(timezone.utc)),
         "meta": {"firstDay": first_day, "firstSessionAt": stats.get("firstSessionDate") or (first_day and first_day + "T00:00:00"),
                  "longestSessionMs": longest, "hours": hours, "statsThrough": last},
         "days": days, "chats": keep, "scanned": scanned,
